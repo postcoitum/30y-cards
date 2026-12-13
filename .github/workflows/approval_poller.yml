@@ -37,7 +37,7 @@ on:
 # 오히려 더 중요해졌다 - 버튼을 연타해도 순서대로 한 번씩만 처리된다.
 concurrency:
   group: approval-poller
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   watch:
@@ -91,6 +91,7 @@ jobs:
           # 셸 명령이 아니라 **환경변수**로 넘기는 이유: 사람이 쓴 자유 문장(수정 지시)이
           # 그대로 들어와 셸 이스케이프 사고가 나기 쉽다.
           TELEGRAM_UPDATE_JSON: ${{ toJSON(github.event.client_payload.update) }}
+          PERSIST_PUBLISH_INTENT: "true"
           AUTO_PUBLISH_DATE: ${{ github.event.client_payload.publish_date }}
         run: |
           if [ "${{ github.event_name }}" = "repository_dispatch" ]; then

@@ -1,0 +1,145 @@
+# 이 파일이 사는 곳: **postcoitum/30y-cards** 레포의 .github/workflows/editor_rerender.yml
+# 공개 레포는 표준 러너가 무료 무제한이라 웹 에디터의 반복 재렌더(PNG+릴스)를 여기서 처리한다.
+# 보안: pull_request 트리거 금지, 시크릿·초안 원문 로그 출력 금지.
+
+name: 웹 에디터 재렌더
+
+on:
+  repository_dispatch:
+    types: [editor-rerender]
+  workflow_dispatch:
+    inputs:
+      publish_date:
+        description: '재렌더할 발행일 (YYYY-MM-DD)'
+        required: true
+        type: string
+      target_status:
+        description: '완료 후 상태 (ready 또는 hold)'
+        required: false
+        type: choice
+        options: [ready, hold]
+        default: ready
+
+concurrency:
+  group: 30y-editor-rerender
+  cancel-in-progress: false
+
+jobs:
+  rerender:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: 파이프라인 코드 체크아웃 (private 30y)
+        uses: actions/checkout@v4
+        with:
+          repository: postcoitum/30y
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Playwright Chromium 캐시
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: 의존성 설치 (pip + Chromium + ffmpeg)
+        run: |
+          set -euo pipefail
+          (
+            if ! command -v ffmpeg >/dev/null; then
+              sudo apt-get update && sudo apt-get install -y ffmpeg
+            fi
+            ffmpeg -version > /dev/null
+          ) &
+          media_pid=$!
+          pip install -q -r requirements.txt
+          python -m playwright install chromium
+          wait "$media_pid"
+
+      - name: 에디터 변경사항 재렌더 및 업로드
+        env:
+          CARDS_REPO_TOKEN: ${{ secrets.CARDS_REPO_TOKEN }}
+          KOREAN_LINEBREAK_ENGINE: ${{ vars.KOREAN_LINEBREAK_ENGINE || 'v2' }}
+          PUBLISH_DATE: ${{ github.event.client_payload.publish_date || inputs.publish_date }}
+          TARGET_STATUS: ${{ github.event.client_payload.target_status || inputs.target_status || 'ready' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PUBLISH_DATE" ]; then
+            echo "::error::publish_date가 비어 있습니다"
+            exit 1
+          fi
+          python editor_apply.py --date "$PUBLISH_DATE" --mode rerender --target-status "$TARGET_STATUS"
+
+      - name: 결과 커밋 및 push (rebase 재시도)
+        if: always()
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --unset-all http.https://github.com/.extraheader || true
+          git remote set-url origin "https://x-access-token:${PRIVATE_REPO_TOKEN}@github.com/postcoitum/30y.git"
+          git add pending/ data/editor_index.json || true
+          if git diff --staged --quiet; then
+            echo "저장할 변경 없음"
+            exit 0
+          fi
+          git commit -m "editor: 재렌더 결과 반영"
+          for i in 1 2 3; do
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "push 재시도 (${i}/3)"
+            sleep $((i * 3))
+          done
+          echo "::error::재렌더 결과 push 실패"
+          exit 1
+
+      - name: 20시 이후 완료 시 당일 자동 게시 인계
+        if: success()
+        env:
+          CARDS_REPO_TOKEN: ${{ secrets.CARDS_REPO_TOKEN }}
+          PUBLISH_DATE: ${{ github.event.client_payload.publish_date || inputs.publish_date }}
+          TARGET_STATUS: ${{ github.event.client_payload.target_status || inputs.target_status || 'ready' }}
+        run: |
+          TODAY_KST=$(TZ=Asia/Seoul date +%F)
+          HOUR_KST=$(TZ=Asia/Seoul date +%H)
+          if [ "$TARGET_STATUS" != "ready" ] || [ "$PUBLISH_DATE" != "$TODAY_KST" ] || [ "$HOUR_KST" -lt 20 ]; then
+            exit 0
+          fi
+          SHOULD_DISPATCH=$(python -c '
+          import os, pending_store
+          e = pending_store.load(os.environ["PUBLISH_DATE"]) or {}
+          print("yes" if e.get("status") == "ready" and not e.get("media_ids") and not e.get("published_formats") else "no")
+          ')
+          if [ "$SHOULD_DISPATCH" != "yes" ]; then
+            exit 0
+          fi
+          jq -n --arg date "$PUBLISH_DATE" \
+            '{event_type:"auto-publish",client_payload:{publish_date:$date}}' |
+            curl -fsS --retry 3 --retry-delay 5 --retry-all-errors \
+              -X POST "https://api.github.com/repos/postcoitum/30y-cards/dispatches" \
+              -H "Authorization: Bearer ${CARDS_REPO_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary @-
+
+      - name: 실패 알림
+        if: failure() || cancelled()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -sS --retry 3 --retry-all-errors \
+            -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=🚨 웹 에디터 재렌더가 실패했습니다. 로그: ${RUN_URL}" \
+            > /dev/null || true
